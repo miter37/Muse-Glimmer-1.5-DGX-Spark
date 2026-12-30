@@ -1,3 +1,19 @@
+# DFlash-2 cross-checking on DGX Spark
+
+**Experimental fork of [MiaAI-Lab](https://github.com/MiaAI-Lab/Muse-Glimmer-1.5-DGX-Spark)** · [한국어 사용법 및 실험 설계](GUARD.ko.md) · [Rust policy](zig/guard.rs) · [CUDA and Zig patch](zig/patches-upstream/0002-dflash-crosscheck.patch)
+
+This fork compares pre-noise DFlash candidate scores with target logits during verification. A Rust policy can switch to an already verified child before TensorFold commits its KV path. It covers thinking and final output. It defaults to off. Applying a correction changes the target distribution.
+
+```bash
+git clone https://github.com/miter37/Muse-Glimmer-1.5-DGX-Spark.git
+cd Muse-Glimmer-1.5-DGX-Spark
+./scripts/guard-ab.sh --repeats 2
+```
+
+The paired experiment uses Docker on one Spark, starts a local-only server for each of off, shadow and apply, and records quality regressions, fixes, throughput and token parity in the runs directory. Docker installs rustc. Native builds also require a Rust 2021 compiler. GPU measurements for this fork are pending. All performance numbers in the upstream README below are for the original engine.
+
+---
+
 <h1 align="center">Muse-Glimmer-1.5-30B NVFP4 on One DGX Spark</h1>
 
 <p align="center">

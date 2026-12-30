@@ -7,7 +7,7 @@ ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      cmake make curl xz-utils git libturbojpeg libwebp7 \
+      cmake make curl xz-utils git rustc libturbojpeg libwebp7 \
     && rm -rf /var/lib/apt/lists/*
 
 ARG ZIG_VERSION=0.17.0
@@ -34,6 +34,7 @@ ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
+COPY guard.rs /tensorfold/zig/guard.rs
 COPY patches-upstream /opt/tf-patches-upstream
 RUN cd /tensorfold && \
     for p in /opt/tf-patches-upstream/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
@@ -46,12 +47,16 @@ RUN cd /tensorfold && \
     cp zig-out/native/bin/tensorfold-native /opt/tensorfold/bin/ && \
     test -x /opt/tensorfold/bin/tensorfold-native
 
+# Positive and negative controls for the actual guard kernel, no model weights needed.
+COPY guard_cuda.cu /tmp/guard_cuda.cu
+RUN nvcc -std=c++17 -O3 -arch=sm_${SM}a -I/tensorfold/zig/kernels/cuda /tmp/guard_cuda.cu -o /opt/tensorfold/bin/guard-cuda-test
+
 # Build libtfgrammar.so (xgrammar v0.2.8) for structured output & required tool calls
 RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \
       https://github.com/mlc-ai/xgrammar /deps/xgrammar && \
     test "$(git -C /deps/xgrammar rev-parse HEAD)" = "${XGRAMMAR_COMMIT}" && \
     cd /tensorfold && \
-    /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=ReleaseFast --prefix /grammar -j4 && \
+    /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=fast --prefix /grammar -j4 && \
     cp /grammar/native/lib/libtfgrammar.so /opt/tensorfold/lib/ && \
     for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES; do \
       if [ -e "/tensorfold/$f" ]; then cp -a "/tensorfold/$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done && \

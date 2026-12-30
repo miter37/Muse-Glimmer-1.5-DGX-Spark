@@ -1,0 +1,681 @@
+diff --git a/zig/build/muse_glimmer_nvfp4_cuda.zig b/zig/build/muse_glimmer_nvfp4_cuda.zig
+index 3f34356..fdff4a5 100644
+--- a/zig/build/muse_glimmer_nvfp4_cuda.zig
++++ b/zig/build/muse_glimmer_nvfp4_cuda.zig
+@@ -2,7 +2,7 @@
+ const std = @import("std");
+ 
+ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, dense: *std.Build.Module) *std.Build.Module {
+-    return b.createModule(.{
++    const mod = b.createModule(.{
+         .root_source_file = b.path("zig/src/families/muse_glimmer_nvfp4/cuda.zig"),
+         .target = target,
+         .optimize = optimize,
+@@ -15,4 +15,9 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
+             .{ .name = "dflash", .module = dense.import_table.get("dflash").? },
+         },
+     });
++    const rust = b.addSystemCommand(&.{ "rustc", "--edition=2021", "--crate-type=staticlib", "-Cpanic=abort", "-O" });
++    rust.addFileArg(b.path("zig/guard.rs"));
++    rust.addArg("-o");
++    mod.addObjectFile(rust.addOutputFileArg("libmg_guard.a"));
++    return mod;
+ }
+diff --git a/zig/kernels/cuda/mg_guard.cuh b/zig/kernels/cuda/mg_guard.cuh
+new file mode 100644
+index 0000000..b16237b
+--- /dev/null
++++ b/zig/kernels/cuda/mg_guard.cuh
+@@ -0,0 +1,108 @@
++#pragma once
++#include <cuda_bf16.h>
++#include <math_constants.h>
++#include <stdint.h>
++
++// Scores are attached to the pending row (0) and to each expanded draft
++// row in target order. One buffer per dense slot, never per batch index.
++struct MgEvidence {
++    uint32_t ids[64];
++    float z[64];
++    uint32_t input, parent, n;
++};
++struct MgResult {
++    uint32_t input, parent, chosen, alt;
++    float confidence, odds, deficit;
++    uint32_t known;
++};
++static_assert(sizeof(MgEvidence) == 524 && sizeof(MgResult) == 32, "DF2 guard ABI");
++
++// Cross-check drawn target tokens without downloading vocabulary-sized logits.
++// One block per parent. Results are advisory: the host verifies tree identity,
++// token classes, stop conditions and the actually reachable path before commit.
++extern "C" __global__ void __launch_bounds__(256) tf_mg_crosscheck(
++    const MgEvidence* evidence, const __nv_bfloat16* logits,
++    const uint32_t* draws, const uint2* picks, MgResult* out,
++    uint32_t vocab, uint32_t sampled, float floor_p, float odds,
++    float max_gap, float inv_t, float top_p, float min_log, uint32_t top_k) {
++    const unsigned r = blockIdx.x, t = threadIdx.x;
++    const MgEvidence& e = evidence[r];
++    const auto* row = logits + size_t(r) * vocab;
++    const unsigned y = sampled ? draws[r] : picks[r].x;
++    __shared__ unsigned alt, scan;
++    __shared__ float za;
++    if (!t) {
++        scan = 0;
++        MgResult res = {e.input, e.parent, y, y, 0.f, 0.f, 0.f, 0};
++        if (e.n >= 2 && e.n <= 64 && y < 200000 && y < vocab) {
++            float best = -CUDART_INF_F, at_y = 0;
++            unsigned x = y;
++            bool valid = true;
++            for (unsigned j = 0; j < e.n; ++j) {
++                const float z = e.z[j];
++                if (!isfinite(z)) valid = false;
++                if (e.ids[j] == y) { res.known = 1; at_y = z; }
++                if (z > best) { best = z; x = e.ids[j]; }
++            }
++            if (valid && x != y && x < 200000 && x < vocab &&
++                (!res.known || best - at_y >= odds)) {
++                // A missing y is censored, never assigned zero probability.
++                float sum = 0.f;
++                for (unsigned j = 0; j < e.n; ++j) sum += expf(e.z[j] - best);
++                res.confidence = 1.f / sum;
++                res.odds = res.known ? best - at_y : 0.f;
++                za = __bfloat162float(row[x]);
++                float zy = __bfloat162float(row[y]);
++                if (res.confidence >= (res.known ? floor_p : fmaxf(.95f, floor_p))
++                        && isfinite(za) && isfinite(zy) && fabsf(zy - za) <= max_gap) {
++                    alt = x;
++                    if (sampled) scan = 1;
++                    else { res.alt = x; res.deficit = zy - za; }
++                }
++            }
++        }
++        out[r] = res;
++    }
++    __syncthreads();
++    if (!scan) return;
++
++    // A sampled token can itself be in the tail. Compare the replacement
++    // against the true target maximum, and conservatively honor filters.
++    // Counting ties as ahead and ignoring tail mass lower-bounds eligibility.
++    float mx = -CUDART_INF_F, mass = 0.f;
++    unsigned ahead = 0;
++    for (unsigned i = t; i < vocab; i += 256) {
++        float v = __bfloat162float(row[i]);
++        mx = fmaxf(mx, v);
++        if (i != alt && v >= za) {
++            ahead++;
++            mass += expf((v - za) * inv_t);
++        }
++    }
++    __shared__ float peaks[8], weights[8];
++    __shared__ unsigned ranks[8];
++    for (int k = 16; k; k >>= 1) {
++        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, k));
++        mass += __shfl_xor_sync(0xffffffff, mass, k);
++        ahead += __shfl_xor_sync(0xffffffff, ahead, k);
++    }
++    if (!(t & 31)) {
++        peaks[t >> 5] = mx;
++        weights[t >> 5] = mass;
++        ranks[t >> 5] = ahead;
++    }
++    __syncthreads();
++    if (!t) {
++        for (int j = 1; j < 8; ++j) {
++            mx = fmaxf(mx, peaks[j]);
++            mass += weights[j];
++            ahead += ranks[j];
++        }
++        float deficit = mx - za;
++        out[r].deficit = deficit;
++        if (deficit <= max_gap && -deficit * inv_t >= min_log &&
++                (!top_k || ahead < top_k) &&
++                (top_p <= 0.f || top_p >= 1.f || mass < top_p * (mass + 1.f)))
++            out[r].alt = alt;
++    }
++}
+diff --git a/zig/kernels/cuda/muse_glimmer.cu b/zig/kernels/cuda/muse_glimmer.cu
+index 5519dda..c7ac1f5 100644
+--- a/zig/kernels/cuda/muse_glimmer.cu
++++ b/zig/kernels/cuda/muse_glimmer.cu
+@@ -4617,6 +4617,8 @@ __device__ __forceinline__ float df2_race_uniform(uint64_t seed, uint32_t pos, u
+ 
+ }  // namespace
+ 
++#include "mg_guard.cuh"
++
+ struct SelectStreamParam {
+     uint64_t first_pos;
+     uint64_t seed;
+@@ -4639,8 +4641,11 @@ struct SelectStreamParam {
+     float depth_decay;
+     float noise_slope;
+     float chance_scale;
++    MgEvidence* guard;
+ };
+ 
++static_assert(sizeof(SelectStreamParam) == 104, "SelectStreamParam ABI");
++
+ struct SelectTreeOut {
+     uint32_t count;
+     uint32_t tokens[64];
+@@ -4746,6 +4751,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_mg_df2_select_tree(
+     const int lane = tid & 31;
+     const SelectStreamParam pm = params[s];
+     SelectTreeOut* dst = outs + s;
++    if (pm.guard && tid < 64) {
++        pm.guard[tid].n = 0;
++        pm.guard[tid].input = 0xffffffffu;
++        pm.guard[tid].parent = 0xffffffffu;
++        if (!tid) {
++            pm.guard[0].input = pm.anchor;
++            pm.guard[0].parent = 0xffffffffu;
++        }
++    }
+ 
+     const float* unary_s = unary_all + static_cast<size_t>(s) * depth * topk;
+     const uint32_t* cands_s = cands_all + static_cast<size_t>(s) * depth * topk;
+@@ -4867,7 +4881,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_mg_df2_select_tree(
+             for (int e = 0; e < 8; ++e) dot = fmaf(sm_pw[lane * 8 + e], vf[e], dot);
+             dot = warp_sum32(dot);
+             if (lane == 0) {
+-                sm_raw_z[c] = (urow[c] + ew * dot) * inv_temp;
++                const float raw = urow[c] + ew * dot;
++                sm_raw_z[c] = raw * inv_temp;
++                if (pm.guard) {
++                    // Before temperature, truncation, Gumbel noise and path scoring.
++                    MgEvidence& ev = pm.guard[cur_parent_idx + 1];
++                    ev.z[c] = raw;
++                    ev.ids[c] = crow[c];
++                    if (!c) ev.n = topk;
++                }
+             }
+         }
+         __syncthreads();
+@@ -5065,6 +5087,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_mg_df2_select_tree(
+             } else {
+                 dst->tokens[step] = tok;
+                 dst->parents[step] = par;
++                if (pm.guard) {
++                    pm.guard[step + 1].input = tok;
++                    pm.guard[step + 1].parent = par + 1;
++                }
+                 const float ch = expf(sc * pm.chance_scale);
+                 dst->chances[step] = (pm.use_tree != 0) ? fminf(fmaxf(ch, 0.0f), 0.999f) : ch;
+                 dst->count = static_cast<uint32_t>(step + 1);
+diff --git a/zig/src/core/engine_stats.zig b/zig/src/core/engine_stats.zig
+index 7655973..6a9c9d6 100644
+--- a/zig/src/core/engine_stats.zig
++++ b/zig/src/core/engine_stats.zig
+@@ -10,6 +10,7 @@ pub const Stats = struct {
+         adjusted_estimates: u64 = 0,
+     };
+ 
++    guard: @import("lanes").Stream.Guard = .{},
+     adaptive: ?Adaptive = null,
+     replay: ?struct { checked: u64, kept: u64 } = null,
+     rounds: u64 = 0,
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 42e4f5b..014d682 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -332,7 +332,7 @@ pub const LaneHost = struct {
+         h.gpa.free(job.marks);
+         h.gpa.free(job.key);
+         const s = &job.stream;
+-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .grammar = if (s.grammar_time.windows > 0) s.grammar_time else null, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .prefill_widths = s.prefill_widths.items, .loop_period = s.loop_period, .gpu_seconds = s.gpu_seconds, .memory_version = job.memory_version, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .remote_prefix = if (s.reuse.remote) s.cached else 0, .pulled_prefix = if (s.reuse.pulled) s.cached else 0, .prompt_cache = if (h.cache != null) job.why.ended(job.stream.cached) else if (job.stream.cache_why) |w| w.ended(job.stream.cached) else null } else .{};
++        const stats: Stats = if (job.started) .{ .guard = s.guard, .rounds = s.rounds, .grammar = if (s.grammar_time.windows > 0) s.grammar_time else null, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .prefill_widths = s.prefill_widths.items, .loop_period = s.loop_period, .gpu_seconds = s.gpu_seconds, .memory_version = job.memory_version, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .remote_prefix = if (s.reuse.remote) s.cached else 0, .pulled_prefix = if (s.reuse.pulled) s.cached else 0, .prompt_cache = if (h.cache != null) job.why.ended(job.stream.cached) else if (job.stream.cache_why) |w| w.ended(job.stream.cached) else null } else .{};
+         var told = if (job.started) recalls.finished(h, job, reason, stats) else stats;
+         told.adaptive = adaptive;
+         if (job.started and job.custom == null and job.request.draft_token_ids.len > 0) {
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index a923a49..a8626d7 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -147,6 +147,15 @@ pub const Spec = struct {
+     memory_active: bool = false, // Folded Memory Weights v3 state injected as virtual prefix
+ };
+ pub const Stream = struct {
++    pub const Guard = struct {
++        enabled: bool = false,
++        apply: bool = false,
++        windows: u64 = 0,
++        hits: u64 = 0,
++        thinking_hits: u64 = 0,
++        kept: u64 = 0,
++    };
++    guard: Guard = .{},
+     embedding: ?@import("embedding.zig").Batch = null,
+     readout: ?*const @import("readout.zig").Spec = null, // the request's; the backend writes its logits
+     memory_active: bool = false,
+diff --git a/zig/src/cuda_dense/backend.zig b/zig/src/cuda_dense/backend.zig
+index 64202a9..fdfda0f 100644
+--- a/zig/src/cuda_dense/backend.zig
++++ b/zig/src/cuda_dense/backend.zig
+@@ -25,6 +25,9 @@ pub const round_rows = mdl.round_rows;
+ pub const max_window = pages.window;
+ 
+ const Lane = struct {
++    guard_position: u64 = 0,
++    guard_active: bool = false,
++    guard_child: u32 = 0,
+     slot: usize,
+     len: u64 = 0, // the cache length: positions [0, len) hold this stream's keys
+     base: u64 = 0, // the cache length the last verify started from
+@@ -57,6 +60,7 @@ pub fn Dense(comptime R: type) type {
+         lanes: std.AutoHashMapUnmanaged(*const Stream, Lane) = .empty,
+         free: []bool, // slot i is free
+         draws: Draws,
++        cross: if (@hasDecl(R, "Cross")) ?R.Cross else ?void = null,
+         slot_bufs: []cuda.DeviceBuffer, // a slot's last-row logits, then its rule: two a slot
+         pool: ?kv.Pool = null, // the pages every slot leases (attach)
+         tower: Vision,
+@@ -74,7 +78,7 @@ pub fn Dense(comptime R: type) type {
+ 
+         /// The device bytes `init` allocates: the draws and a round's slots' last rows and rules.
+         pub fn openBytes(vocab: usize) usize {
+-            return Draws.openBytes() + round_rows * (vocab * 2 + @sizeOf(cuda.sample.Rule));
++            return (if (@hasDecl(R, "Cross")) R.Cross.bytes(round_rows) else 0) + Draws.openBytes() + round_rows * (vocab * 2 + @sizeOf(cuda.sample.Rule));
+         }
+ 
+         /// One slot's image rows: the tower's per-request image tokens at `hidden` bf16, 0 without a tower or when lazy.
+@@ -125,6 +129,7 @@ pub fn Dense(comptime R: type) type {
+         pub fn deinit(x: *D) void {
+             cuda.completion.drain(x.d, x.e.s, "the dense engine did not drain before its decode graphs and buffers were freed");
+             x.graphs.clear();
++            if (@hasDecl(R, "Cross")) if (x.cross) |*c| c.deinit(x.gpa);
+             x.freeTaps();
+             x.dropFeatures(0);
+             x.feats.deinit(x.gpa);
+@@ -589,12 +594,18 @@ pub fn Dense(comptime R: type) type {
+                     }
+                 }
+             }
++            // Same stream as the verifier. Enqueue before its normal readback.
++            var guarded = false;
++            if (@hasDecl(R, "Cross")) {
++                if (x.cross) |*c| guarded = try c.launch(x, windows, ring);
++            }
+             var got: [round_rows]u32 = undefined;
+             if (fused_nf) |nf_ptr| {
+                 try x.draws.tokensSampled(ring, got[0..total], nf_ptr);
+             } else {
+                 try x.draws.tokens(ring, got[0..total]);
+             }
++            if (@hasDecl(R, "Cross") and guarded) try x.cross.?.finish(x, windows, got[0..total]);
+             at = 0;
+             for (windows, out) |w, o| {
+                 const l = x.lanes.getPtr(w.stream).?;
+@@ -622,6 +633,10 @@ pub fn Dense(comptime R: type) type {
+                         try R.compactKv(x.e, l.slot, l.base, path);
+                     } else return error.ChainsOnly;
+                 }
++                if (@hasDecl(R, "Cross") and l.guard_child != 0) {
++                    if (std.mem.indexOfScalar(u32, path, l.guard_child) != null) w.stream.guard.kept += 1;
++                    l.guard_child = 0;
++                }
+                 l.len = l.base + path.len; // caches are positional: later rows overwrite what the rejected ones wrote
+             }
+         }
+diff --git a/zig/src/families/dflash/drafter.zig b/zig/src/families/dflash/drafter.zig
+index 90c820e..f0808c1 100644
+--- a/zig/src/families/dflash/drafter.zig
++++ b/zig/src/families/dflash/drafter.zig
+@@ -14,6 +14,7 @@ pub fn Source(comptime L: type) type {
+         taps: *const fn (ptr: *anyopaque, s: *L.Stream, start: u64, count: u32) anyerror!op.View,
+         /// The stream's draft key/value caches (a nonzero handle), empty for a new stream.
+         cache: *const fn (ptr: *anyopaque, s: *L.Stream) anyerror!u64,
++        evidence: ?*const fn (*anyopaque, *L.Stream, u64) u64 = null,
+         /// Optional multi-stream stacked tap copy into one contiguous view for batched absorb+block frames.
+         taps_stacked: ?*const fn (ptr: *anyopaque, streams: []const *L.Stream, starts: []const u64, counts: []const u32) anyerror!op.View = null,
+         /// Optional non-prefix tree path tap gather for single-stream absorb+block frames.
+@@ -190,11 +191,12 @@ pub fn Drafter(comptime L: type) type {
+                 }
+             }
+         }
+-        fn makeSelectReq(d: *Self, pending: u32, position: u64, n: u32, sampling: ?L.Sampling) op.SelectReq {
++        fn makeSelectReq(d: *Self, stream: *L.Stream, pending: u32, position: u64, n: u32, sampling: ?L.Sampling) op.SelectReq {
+             const is_sampled = if (sampling) |s| (std.math.isFinite(s.temperature) and s.temperature > 0) else false;
+             const use_tree = d.tree_nodes > 0 and is_sampled and d.tree_children > 1;
+             const max_n: u32 = if (use_tree) @min(n, d.tree_nodes) else @min(n, d.depth);
+             var req: op.SelectReq = .{
++                .guard = if (d.source.evidence) |get| get(d.source.ptr, stream, position) else 0,
+                 .anchor = pending,
+                 .first_position = position,
+                 .seed = 0,
+@@ -322,7 +324,7 @@ pub fn Drafter(comptime L: type) type {
+                         try execution.encodeStacked(d.ops, d.graph, d.preparation, frame, .{ .taps = view, .positions = positions[0..n], .spans = &.{.{ .stream = 0, .first = 0, .rows = n }} });
+                         try d.ops.vtable.context_stage(d.ops.ptr, tx, frame, next);
+                         const output = try execution.encodeStreams(d.ops, d.graph, d.preparation, &.{.{ .context = next, .anchor = h_item.pending }}, frame, run_blk, &.{});
+-                        const reqs = [1]op.SelectReq{d.makeSelectReq(h_item.pending, h_item.position, @min(h_item.depth, max_cap), h_item.sampling)};
++                        const reqs = [1]op.SelectReq{d.makeSelectReq(h_item.stream, h_item.pending, h_item.position, @min(h_item.depth, max_cap), h_item.sampling)};
+                         var outs: [1]op.SelectOut = .{.{}};
+                         try sel_fn(d.ops.ptr, frame, output.head, output.projected, d.graph.config, run_blk, &reqs, &outs);
+                         d.ops.vtable.context_abort(d.ops.ptr, tx);
+@@ -490,7 +492,7 @@ pub fn Drafter(comptime L: type) type {
+                     const max_cap = @max(d.depth, d.tree_nodes);
+                     for (0..take) |k| {
+                         const h_item = holds[off + k];
+-                        reqs[k] = d.makeSelectReq(h_item.pending, h_item.position, @min(@min(h_item.depth, max_cap), stream_cap), h_item.sampling);
++                        reqs[k] = d.makeSelectReq(h_item.stream, h_item.pending, h_item.position, @min(@min(h_item.depth, max_cap), stream_cap), h_item.sampling);
+                     }
+                     try sel_fn(d.ops.ptr, frame, output.head, output.projected, d.graph.config, block, reqs[0..take], outs[0..take]);
+                     for (0..take) |k| {
+@@ -530,7 +532,7 @@ pub fn Drafter(comptime L: type) type {
+                     const frame = try d.ops.vtable.begin(d.ops.ptr);
+                     defer d.ops.vtable.release(d.ops.ptr, frame);
+                     const output = try execution.encodeStreams(d.ops, d.graph, d.preparation, &.{.{ .context = e.context, .anchor = item.pending }}, frame, d.graph.config.block, &.{});
+-                    const reqs = [1]op.SelectReq{d.makeSelectReq(item.pending, item.position, n, item.sampling)};
++                    const reqs = [1]op.SelectReq{d.makeSelectReq(item.stream, item.pending, item.position, n, item.sampling)};
+                     var outs: [1]op.SelectOut = .{.{}};
+                     try sel_fn(d.ops.ptr, frame, output.head, output.projected, d.graph.config, d.graph.config.block, &reqs, &outs);
+                     applySelectOut(e, outs[0], reqs[0].use_tree);
+diff --git a/zig/src/families/dflash/operators.zig b/zig/src/families/dflash/operators.zig
+index 5c3fdb6..c860d50 100644
+--- a/zig/src/families/dflash/operators.zig
++++ b/zig/src/families/dflash/operators.zig
+@@ -55,6 +55,7 @@ pub const BlockMask = enum { all_slots };
+ pub const Attention = struct { context: Context, config: Config, layer: u32, query: View, keys: View, values: View, positions: []const u64, mask: BlockMask = .all_slots, streams: []const Context = &.{}, block: u32 = 0 };
+ /// Parameters for GPU-side coupled Gumbel-max tree selection (avoids D2H lattice + CPU codebook reads).
+ pub const SelectReq = struct {
++    guard: u64 = 0,
+     anchor: u32,
+     first_position: u64,
+     seed: u64,
+diff --git a/zig/src/families/muse_glimmer_nvfp4/cross.zig b/zig/src/families/muse_glimmer_nvfp4/cross.zig
+new file mode 100644
+index 0000000..fe80070
+--- /dev/null
++++ b/zig/src/families/muse_glimmer_nvfp4/cross.zig
+@@ -0,0 +1,151 @@
++//! Optional DFlash-2 evidence. No logits cross PCIe. Uploads are piggybacked
++//! on SelectStreamParam. The only new download follows the normal draw fence.
++const std = @import("std");
++const cuda = @import("cuda");
++
++const Row = extern struct {
++    input: u32,
++    parent: u32,
++    chosen: u32,
++    alt: u32,
++    confidence: f32,
++    odds: f32,
++    deficit: f32,
++    known: u32,
++};
++const Piece = extern struct { kind: u32, len: u32, bytes: [24]u8 };
++extern fn mg_piece([*]const u8, usize) Piece;
++extern fn mg_decide([*]const Row, [*]const u32, ?[*]const i32, [*]const u32, usize, [*]const Piece, usize, [*]const u32, usize, u32) u32;
++const stride = 64 * 524;
++const Mode = enum { off, shadow, apply };
++
++fn env(name: [:0]const u8, fallback: []const u8) []const u8 {
++    return if (std.c.getenv(name)) |v| std.mem.span(v) else fallback;
++}
++fn number(name: [:0]const u8, fallback: []const u8, upper: f32) !f32 {
++    const f = try std.fmt.parseFloat(f32, env(name, fallback));
++    if (!std.math.isFinite(f) or f < 0 or f > upper) return error.InvalidGuardSetting;
++    return f;
++}
++
++pub const Cross = struct {
++    pieces: []Piece,
++    store: cuda.DeviceBuffer,
++    offset: usize,
++    mode: Mode,
++    options: u32,
++    p: f32,
++    odds: f32,
++    gap: f32,
++    trace: bool,
++    rows: [128]Row = undefined,
++
++    pub fn bytes(slots: usize) usize {
++        return if (std.mem.eql(u8, env("TF_MG_GUARD", "off"), "off")) 0 else slots * (stride + @sizeOf(Row));
++    }
++
++    pub fn init(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, vocab: usize, slots: usize) !?Cross {
++        const mode = std.meta.stringToEnum(Mode, env("TF_MG_GUARD", "off")) orelse return error.InvalidGuardSetting;
++        if (mode == .off) return null;
++        if (vocab != 202048 or slots > 128) return error.GuardShape;
++        const options = try std.fmt.parseInt(u32, env("TF_MG_GUARD_FLAGS", "0"), 10);
++        if (options > 7) return error.InvalidGuardSetting;
++        const conf = try number("TF_MG_GUARD_P", "0.85", 1);
++        const odds = try number("TF_MG_GUARD_ODDS", "5", 100);
++        const gap = try number("TF_MG_GUARD_GAP", "0.5", 10);
++        const trace = std.mem.eql(u8, env("TF_MG_GUARD_TRACE", "0"), "1");
++        const raw = try std.Io.Dir.cwd().readFileAlloc(io, env("TF_MG_GUARD_TOKENIZER", "tokenizer.json"), a, .limited(128 << 20));
++        defer a.free(raw);
++        const Map = std.json.ArrayHashMap(u32);
++        const Tokenizer = struct { model: struct { vocab: Map } };
++        var parsed = try std.json.parseFromSlice(Tokenizer, a, raw, .{ .ignore_unknown_fields = true });
++        defer parsed.deinit();
++        const pieces = try a.alloc(Piece, vocab);
++        errdefer a.free(pieces);
++        @memset(pieces, std.mem.zeroes(Piece));
++        const map = &parsed.value.model.vocab.map;
++        if (map.count() < 200000) return error.GuardVocab;
++        var it = map.iterator();
++        while (it.next()) |entry| {
++            const id = entry.value_ptr.*;
++            const key = entry.key_ptr.*;
++            if (id < 200000) pieces[id] = mg_piece(key.ptr, key.len);
++        }
++        const offset = slots * stride;
++        const store = try cuda.DeviceBuffer.alloc(d, offset + slots * @sizeOf(Row));
++        std.log.info("mg_guard mode={s} flags={d} p={d} log_odds={d} max_gap={d}", .{ @tagName(mode), options, conf, odds, gap });
++        return .{ .pieces = pieces, .store = store, .offset = offset, .mode = mode, .options = options, .p = conf, .odds = odds, .gap = gap, .trace = trace };
++    }
++    pub fn deinit(c: *Cross, a: std.mem.Allocator) void {
++        c.store.free();
++        a.free(c.pieces);
++    }
++    pub fn deck(c: *const Cross, slot: usize) u64 {
++        return c.store.ptr + slot * stride;
++    }
++
++    pub fn launch(c: *Cross, b: anytype, windows: anytype, ring: usize) !bool {
++        var at: usize = 0;
++        var ran = false;
++        for (windows) |w| {
++            const l = b.lanes.getPtr(w.stream).?;
++            const n = l.rows.items.len;
++            w.stream.guard.enabled = true;
++            w.stream.guard.apply = c.mode == .apply;
++            l.guard_active = l.guard_position == l.base + 1 and n >= 2 and n <= 64 and w.stream.grammar == null and w.stream.logprobs == null;
++            l.guard_position = 0;
++            l.guard_child = 0;
++            if (l.guard_active) {
++                var a: cuda.Args = .{};
++                a.add(c.deck(l.slot));
++                a.add(b.m.s.logits + at * c.pieces.len * 2);
++                a.add(b.draws.tok.ptr + (ring + at) * 4);
++                a.add(b.draws.picks.ptr + (ring + at) * 8);
++                a.add(c.store.ptr + c.offset + at * @sizeOf(Row));
++                a.add(@as(u32, @intCast(c.pieces.len)));
++                a.add(@as(u32, @intFromBool(l.sampled)));
++                a.add(c.p);
++                a.add(c.odds);
++                a.add(c.gap);
++                a.add(l.rule_val.inv_t);
++                a.add(l.rule_val.top_p);
++                a.add(l.rule_val.min_log);
++                a.add(l.rule_val.top_k);
++                try cuda.launch.launch(b.e.own.cross_fn, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, b.e.s, &a);
++                ran = true;
++            }
++            at += n;
++        }
++        return ran;
++    }
++
++    pub fn finish(c: *Cross, b: anytype, windows: anytype, got: []u32) !void {
++        try c.store.download(c.offset, std.mem.sliceAsBytes(c.rows[0..got.len]));
++        var at: usize = 0;
++        for (windows) |w| {
++            const s = w.stream;
++            const l = b.lanes.getPtr(s).?;
++            const inputs = l.rows.items;
++            const n = inputs.len;
++            defer at += n;
++            if (!l.guard_active) continue;
++            s.guard.windows += 1;
++            const draws = got[at..][0..n];
++            const decision = mg_decide(c.rows[at..].ptr, inputs.ptr, if (w.parents) |pa| pa.ptr else null, draws.ptr, n, c.pieces.ptr, c.pieces.len, s.context.items.ptr, s.context.items.len, c.options);
++            if (decision == 0) continue;
++            const i = decision & 255;
++            const j = (decision >> 8) & 255;
++            if (i >= n or j >= n or j <= i) return error.GuardInvalidDecision;
++            const r = c.rows[at + i];
++            if (inputs[j] != r.alt or r.chosen != draws[i]) return error.GuardInvalidDecision;
++            if (s.isEos(r.chosen) or s.isEos(r.alt) or s.think_end == r.chosen or s.think_end == r.alt) continue;
++            s.guard.hits += 1;
++            if (s.think_open) s.guard.thinking_hits += 1;
++            if (c.trace) std.log.info("mg_guard event mode={s} slot={d} pos={d} reason={d} from={d} to={d} p={d:.4} known={d} odds={d:.3} gap={d:.3}", .{ @tagName(c.mode), l.slot, w.positions[i], decision >> 16, r.chosen, r.alt, r.confidence, r.known, r.odds, r.deficit });
++            if (c.mode == .apply) {
++                draws[i] = r.alt;
++                l.guard_child = j;
++            }
++        }
++    }
++};
+diff --git a/zig/src/families/muse_glimmer_nvfp4/cuda.zig b/zig/src/families/muse_glimmer_nvfp4/cuda.zig
+index 1413d6d..6338210 100644
+--- a/zig/src/families/muse_glimmer_nvfp4/cuda.zig
++++ b/zig/src/families/muse_glimmer_nvfp4/cuda.zig
+@@ -61,6 +61,7 @@ pub const reasoning = true;
+ pub const Weights = weights.Weights;
+ pub const Tower = vision.Tower;
+ pub const Drafter = df2.Drafter(R);
++pub const Cross = @import("cross.zig").Cross;
+ pub const load = weights.load;
+ pub const weightBytes = weights.weightBytes;
+ 
+@@ -143,6 +144,7 @@ pub const Kernels = struct {
+     df2_topk_split_fn: cuda.Function,
+     df2_topk_merge_fn: cuda.Function,
+     df2_gather_succ_fn: cuda.Function,
++    cross_fn: cuda.Function,
+     df2_select_tree_fn: cuda.Function,
+     df2_build_head1bit_mean_fn: cuda.Function,
+     df2_build_head1bit_pack_fn: cuda.Function,
+@@ -337,6 +339,7 @@ pub const Kernels = struct {
+             .df2_topk_split_fn = try mod.function("tf_mg_df2_topk_split"),
+             .df2_topk_merge_fn = try mod.function("tf_mg_df2_topk_merge"),
+             .df2_gather_succ_fn = try mod.function("tf_mg_df2_gather_succ"),
++            .cross_fn = try mod.function("tf_mg_crosscheck"),
+             .df2_select_tree_fn = try mod.function("tf_mg_df2_select_tree"),
+             .df2_build_head1bit_mean_fn = try mod.function("tf_mg_df2_build_head1bit_mean"),
+             .df2_build_head1bit_pack_fn = try mod.function("tf_mg_df2_build_head1bit_pack"),
+diff --git a/zig/src/families/muse_glimmer_nvfp4/dflash2.zig b/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
+index d71ff43..2b0275d 100644
+--- a/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
++++ b/zig/src/families/muse_glimmer_nvfp4/dflash2.zig
+@@ -87,8 +87,14 @@ const SelectStreamParam = extern struct {
+     depth_decay: f32 = 1.0,
+     noise_slope: f32 = 0.0,
+     chance_scale: f32 = 1.0,
++    guard: u64 = 0,
+ };
+ 
++comptime {
++    std.debug.assert(@sizeOf(SelectStreamParam) == 104);
++    std.debug.assert(at_sel_params + 8 * @sizeOf(SelectStreamParam) <= at_sel_outs);
++}
++
+ const SelectTreeOutDev = extern struct {
+     count: u32,
+     tokens: [64]u32,
+@@ -105,7 +111,7 @@ const at_begins = 1408; // [8] i32 = 32 B
+ const at_inv = 1536; // [64] f32 = 256 B
+ const at_vals = 2048; // [4096] f32 = 16384 B (up to 64 rows x top-64)
+ const at_top = 20480; // [4096] u32 = 16384 B (up to 64 rows x top-64)
+-const at_sel_params = 36864; // [8] SelectStreamParam = 512 B
++const at_sel_params = 36864; // [8] SelectStreamParam = 832 B
+ const at_sel_outs = 37888; // [8] SelectTreeOutDev = 6176 B
+ const at_split_vals = 49152; // [64 * 4 * 64] f32 = 65536 B
+ const at_split_ids = 114688; // [64 * 4 * 64] u32 = 65536 B
+@@ -1518,6 +1524,7 @@ pub const Ops = struct {
+                 .depth_decay = r.depth_decay,
+                 .noise_slope = r.noise_slope,
+                 .chance_scale = r.chance_scale,
++                .guard = r.guard,
+             };
+         }
+         try o.put(at_sel_params, std.mem.sliceAsBytes(dev_params[0..n_streams]));
+@@ -1827,11 +1834,13 @@ pub fn Drafter(comptime R: type) type {
+                 x.ops.deinit();
+                 x.graph.deinit();
+             }
++            if (b.cross == null) b.cross = try R.Cross.init(gpa, io, b.d, g.vocab, dense.backend.round_rows);
++            if (b.cross != null and x.ops.ops().vtable.select_trees == null) return error.GuardNeedsGpuSelector;
+             var inner = try Inner.init(
+                 gpa,
+                 x.ops.ops(),
+                 &x.graph,
+-                .{ .ptr = x, .taps = taps, .cache = cache, .taps_stacked = tapsStacked, .taps_rows = tapsRows, .taps_stacked_rows = tapsStackedRows },
++                .{ .ptr = x, .taps = taps, .cache = cache, .evidence = if (b.cross != null) evidence else null, .taps_stacked = tapsStacked, .taps_rows = tapsRows, .taps_stacked_rows = tapsStackedRows },
+                 c.depth(),
+                 step_ms,
+                 dense.backend.round_rows,
+@@ -1935,6 +1944,13 @@ pub fn Drafter(comptime R: type) type {
+             return x.ops.view(dst);
+         }
+ 
++        fn evidence(p: *anyopaque, s: *lanes.Stream, pos: u64) u64 {
++            const b = of(p).b;
++            const l = b.lanes.getPtr(s) orelse return 0;
++            l.guard_position = pos;
++            return b.cross.?.deck(l.slot);
++        }
++
+         fn cache(p: *anyopaque, s: *lanes.Stream) anyerror!u64 {
+             const x = of(p);
+             for (x.inner.entries, 0..) |e, i| if (e.stream == s) return x.ops.reset(i);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 81286ec..4dc0c80 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -157,7 +157,10 @@ pub const Reply = struct {
+     execution_witness: ?Value = null, // the reply binding, when the request asked (witness_reply.zig)
+     structured: bool = false, // its request carried a grammar ("strict" tools, response_format, guided_*)
+ 
++    guarded: bool = false,
++
+     pub fn exactMode(reply: *const Reply) []const u8 {
++        if (reply.guarded) return "guarded";
+         return if (reply.remote_prefix) "remote_prefix" else "exact";
+     }
+ };
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index c0f61d9..87b1e0f 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -530,7 +530,17 @@ pub const Generation = struct {
+         for (m.raised, raised) |r, *slot| slot.* = .{ .bool = r };
+         try runtime.put(a, "prefill_raised", .{ .array = raised });
+         try runtime.put(a, "time_to_first_token", if (g.first_ns) |t| .{ .float = seconds(t - received) } else .null);
+-        try runtime.put(a, "sampling", .{ .string = if (exact) "exact" else "greedy" });
++        try runtime.put(a, "sampling", .{ .string = if (m.stats.guard.apply) "guarded" else if (exact) "exact" else "greedy" });
++        const guard = m.stats.guard;
++        if (guard.enabled) {
++            const counters_guard = try json.newObject(a);
++            try counters_guard.put(a, "mode", .{ .string = if (guard.apply) "apply" else "shadow" });
++            try counters_guard.put(a, "windows", try json.intValue(a, guard.windows));
++            try counters_guard.put(a, "hits", try json.intValue(a, guard.hits));
++            try counters_guard.put(a, "thinking_hits", try json.intValue(a, guard.thinking_hits));
++            try counters_guard.put(a, "kept", try json.intValue(a, guard.kept));
++            try runtime.put(a, "mg_guard", .{ .object = counters_guard });
++        }
+         try runtime.put(a, "drafts", .{ .bool = drafts });
+         if (g.report_seed) try runtime.put(a, "seed", if (g.seed) |v| try json.intValue(a, v) else .null);
+         const sha = @import("tokens.zig").tokenSha(g.collected.items);
+@@ -599,6 +609,7 @@ pub const Generation = struct {
+             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
+             .completion_tokens = g.collected.items.len,
+             .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
++            .guarded = m.stats.guard.apply,
+             .remote_prefix = m.stats.remote_prefix > 0,
+             .runtime = .{ .object = runtime },
+             .speculative = .{ .object = spec },

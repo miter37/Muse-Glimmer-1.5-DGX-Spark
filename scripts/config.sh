@@ -61,7 +61,7 @@ SM="${SM:-121}"
 image_hash() {
   ( cd "$_cfg_root" || exit 1
     cat zig/patches-upstream/*.patch 2>/dev/null
-    cat zig/Dockerfile
+    cat zig/Dockerfile zig/guard.rs tests/guard_cuda.cu
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE sm-$SM"
   ) | sha256sum | cut -c1-12
 }
@@ -128,6 +128,13 @@ TF_MG_DF2_CHILDREN="${TF_MG_DF2_CHILDREN:-6}"
 TF_MG_DF2_TAU="${TF_MG_DF2_TAU:-1.6}"
 TF_MG_DF2_GPU_SELECT="${TF_MG_DF2_GPU_SELECT:-1}"
 TF_SSE_PACE="${TF_SSE_PACE:-1}"
+# Cross-checking is opt-in. Shadow computes and logs decisions without applying them.
+TF_MG_GUARD="${TF_MG_GUARD:-off}"
+TF_MG_GUARD_FLAGS="${TF_MG_GUARD_FLAGS:-0}"
+TF_MG_GUARD_P="${TF_MG_GUARD_P:-0.85}"
+TF_MG_GUARD_ODDS="${TF_MG_GUARD_ODDS:-5}"
+TF_MG_GUARD_GAP="${TF_MG_GUARD_GAP:-0.5}"
+TF_MG_GUARD_TRACE="${TF_MG_GUARD_TRACE:-0}"
 ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
 TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-}"
 TENSORFOLD_CUDA_MEMORY_LIMIT_GB="${TENSORFOLD_CUDA_MEMORY_LIMIT_GB:-}"
@@ -169,7 +176,7 @@ prepared_state() {
   local rt
   rt=$(resolve_runtime)
   printf 'rt=%s img=%s derisked=%s vision=%s max_img=%s model=%s drafter=%s drafts=%s\n' \
-    "$rt" "$IMAGE" "$DERISKED" "$VISION" "$VISION_MAX_IMAGES" "$MODEL_DIR" "$DRAFTER_DIR" "$DRAFTS" | sha256sum | cut -c1-16
+    "$rt" "$IMAGE-$(image_hash)-$TF_MG_GUARD-$TF_MG_GUARD_FLAGS-$TF_MG_GUARD_P-$TF_MG_GUARD_ODDS-$TF_MG_GUARD_GAP-$TF_MG_GUARD_TRACE" "$DERISKED" "$VISION" "$VISION_MAX_IMAGES" "$MODEL_DIR" "$DRAFTER_DIR" "$DRAFTS" | sha256sum | cut -c1-16
 }
 
 muse_engine_env() {
@@ -187,6 +194,12 @@ muse_engine_env() {
     "TF_MG_DF2_TAU=$TF_MG_DF2_TAU"
     "TF_MG_DF2_GPU_SELECT=$TF_MG_DF2_GPU_SELECT"
     "TF_SSE_PACE=$TF_SSE_PACE"
+    "TF_MG_GUARD=$TF_MG_GUARD"
+    "TF_MG_GUARD_FLAGS=$TF_MG_GUARD_FLAGS"
+    "TF_MG_GUARD_P=$TF_MG_GUARD_P"
+    "TF_MG_GUARD_ODDS=$TF_MG_GUARD_ODDS"
+    "TF_MG_GUARD_GAP=$TF_MG_GUARD_GAP"
+    "TF_MG_GUARD_TRACE=$TF_MG_GUARD_TRACE"
   )
   if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
     _out+=(

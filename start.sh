@@ -25,6 +25,13 @@ case "${1:-}" in
 esac
 
 RT=$(resolve_runtime)
+case "$TF_MG_GUARD" in
+  off) ;;
+  shadow|apply)
+    [[ "$DRAFTS" == 1 && "$TF_MG_DF2_GPU_SELECT" == 1 ]] || die "Guard requires DRAFTS=1 and TF_MG_DF2_GPU_SELECT=1"
+    ;;
+  *) die "TF_MG_GUARD must be off, shadow or apply" ;;
+esac
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 URL="http://$API_HOST:$PORT"
 
@@ -207,6 +214,7 @@ fi
 
 # ---------------------------------------------------------------- 3. launch
 muse_engine_env ENGINE_ENV
+ENGINE_ENV+=("TF_MG_GUARD_TOKENIZER=$MODEL_ARG/tokenizer.json")
 
 AUTH=()
 if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then

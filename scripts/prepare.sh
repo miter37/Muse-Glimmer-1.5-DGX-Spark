@@ -42,6 +42,8 @@ if [[ "$RT" == docker ]]; then
     ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
     trap 'rm -rf -- "$ctx"' EXIT
     cp zig/Dockerfile "$ctx/Dockerfile"
+    cp zig/guard.rs "$ctx/guard.rs"
+    cp tests/guard_cuda.cu "$ctx/guard_cuda.cu"
     mkdir -p "$ctx/patches-upstream"
     cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
     nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
@@ -60,19 +62,30 @@ if [[ "$RT" == docker ]]; then
     log "Image $IMAGE already built (hash $hash; --rebuild forces it)"
   fi
 else
-  if [[ $REBUILD -eq 1 || ! -x "$NATIVE_BIN" ]]; then
+  native_stamp="$PWD/TensorFold/.mg-build"
+  if [[ $REBUILD -eq 1 || ! -x "$NATIVE_BIN" || "$(cat "$native_stamp" 2>/dev/null || true)" != "$(image_hash)" ]]; then
+    command -v rustc >/dev/null || die "native guard needs rustc with Rust 2021 support"
     if [[ ! -d "$PWD/TensorFold/.git" ]]; then
       log "Cloning $TF_REPO @ ${TF_REF:0:12} into TensorFold/"
       git init -q "$PWD/TensorFold"
       git -C "$PWD/TensorFold" remote add origin "$TF_REPO"
       git -C "$PWD/TensorFold" fetch -q --depth 1 origin "$TF_REF"
       git -C "$PWD/TensorFold" checkout -q --detach FETCH_HEAD
-      for p in "$PWD"/zig/patches-upstream/*.patch; do
-        [[ -e "$p" ]] || continue
-        log "Applying $(basename "$p")"
-        git -C "$PWD/TensorFold" apply --check "$p" && git -C "$PWD/TensorFold" apply "$p"
-      done
     fi
+    [[ "$(git -C TensorFold rev-parse HEAD)" == "$TF_REF" ]] || die "Native tree is on another TensorFold revision. Use a fresh checkout."
+    # A stock MiaAI checkout may already have 0001. Never reset local edits.
+    for p in "$PWD"/zig/patches-upstream/*.patch; do
+      [[ -e "$p" ]] || continue
+      if [[ $(basename "$p") == 0001-* && -f TensorFold/zig/src/families/muse_glimmer_nvfp4/cross.zig ]]; then continue; fi
+      if git -C TensorFold apply --reverse --check "$p" 2>/dev/null; then continue; fi
+      log "Applying $(basename "$p")"
+      git -C TensorFold apply --check "$p" || die "Incompatible native tree. Keep local changes and build in a fresh checkout."
+      git -C TensorFold apply "$p"
+    done
+    if [[ -f TensorFold/zig/guard.rs ]] && ! cmp -s zig/guard.rs TensorFold/zig/guard.rs; then
+      [[ -s "$native_stamp" && "$(sha256sum <TensorFold/zig/guard.rs)" == "$(cat "$native_stamp.rs" 2>/dev/null)" ]] || die "Local guard.rs has edits. Preserve them before rebuilding."
+    fi
+    cp zig/guard.rs TensorFold/zig/guard.rs
     log "Building native TensorFold binary (sm_$SM, ReleaseFast)"
     (
       cd "$PWD/TensorFold"
@@ -80,6 +93,8 @@ else
         zig build native -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm="$SM" -Doptimize=fast
     )
     [[ -x "$NATIVE_BIN" ]] || die "native build did not produce $NATIVE_BIN"
+    image_hash > "$native_stamp"
+    sha256sum <zig/guard.rs > "$native_stamp.rs"
   else
     log "Native binary ready: $NATIVE_BIN (--rebuild forces rebuild)"
   fi
